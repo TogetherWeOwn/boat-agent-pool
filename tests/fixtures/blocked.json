@@ -1,0 +1,32 @@
+{
+  "now": 100,
+  "local_available": false,
+  "hosts": [
+    {"id":"k","peer":"pk","state":"running","agents":0,"limit":1,"reset":200},
+    {"id":"a","peer":"pa","state":"stopped","agents":null,"limit":1,"reset":null},
+    {"id":"b","peer":"pb","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"c","peer":"pc","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"d","peer":"pd","state":"running","agents":1,"limit":1,"reset":null},
+    {"id":"e","peer":"pe","state":"running","agents":null,"limit":2,"reset":null},
+    {"id":"f","peer":"pf","state":"starting","agents":0,"limit":1,"reset":null},
+    {"id":"g","peer":"pg","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"h","peer":"ph","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"i","peer":"pi","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"j","peer":"pi","state":"stopped","agents":null,"limit":1,"reset":null},
+    {"id":"g","peer":"other","state":"running","agents":0,"limit":1,"reset":null},
+    {"id":"l","peer":"pl","state":"running","agents":1,"limit":2,"reset":101}
+  ],
+  "peers": [
+    {"id":"pc","reachable":false},
+    {"id":"pd","reachable":true},
+    {"id":"pe","reachable":true},
+    {"id":"pf","reachable":true},
+    {"id":"pg","reachable":true},
+    {"id":"ph","reachable":false},
+    {"id":"ph","reachable":true},
+    {"id":"pi","reachable":true},
+    {"id":"pk","reachable":true},
+    {"id":"pl","reachable":true},
+    {"id":"other","reachable":true}
+  ]
+}
