@@ -149,7 +149,7 @@ impl Host {
         }
         match self.state.as_str() {
             "stopped" | "archived" => return HostState::Stopped,
-            "running" => {}
+            "idle" | "ready" | "running" => {}
             _ => return HostState::Unavailable,
         }
         let Some(peer) = peers.first() else {

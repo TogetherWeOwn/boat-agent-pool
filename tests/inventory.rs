@@ -30,14 +30,37 @@ fn report(input: &str) -> Value {
 }
 
 #[test]
-fn selects_a_ready_host_without_echoing_its_peer() {
-    assert_eq!(
-        report(READY),
-        json!({
-            "placement":{"kind":"host","id":"a"},
-            "hosts":[{"id":"a","state":"ready"}]
-        })
-    );
+fn selects_idle_ready_and_running_hosts_with_spare_capacity() {
+    let mut data: Value = serde_json::from_str(READY).unwrap();
+    data["hosts"][0]["limit"] = json!(12);
+    for state in ["idle", "ready", "running"] {
+        data["hosts"][0]["state"] = json!(state);
+        assert_eq!(
+            report(&data.to_string()),
+            json!({
+                "placement":{"kind":"host","id":"a"},
+                "hosts":[{"id":"a","state":"ready"}]
+            }),
+            "{state}"
+        );
+    }
+}
+
+#[test]
+fn archived_and_unknown_hosts_stay_ineligible_with_spare_capacity() {
+    let mut data: Value = serde_json::from_str(READY).unwrap();
+    data["hosts"][0]["limit"] = json!(12);
+    for (state, reason) in [("archived", "stopped"), ("unknown", "unavailable")] {
+        data["hosts"][0]["state"] = json!(state);
+        assert_eq!(
+            report(&data.to_string()),
+            json!({
+                "placement":{"kind":"wait","next_reset":null},
+                "hosts":[{"id":"a","state":reason}]
+            }),
+            "{state}"
+        );
+    }
 }
 
 #[test]
@@ -86,7 +109,13 @@ fn explains_each_blocker_and_waits_for_the_earliest_reset() {
             {"id":"l","state":"reset_wait","until":101}
         ]
     });
-    assert_eq!(report(BLOCKED), expected);
+    for state in ["idle", "ready", "running"] {
+        assert_eq!(
+            report(&BLOCKED.replace("running", state)),
+            expected,
+            "{state}"
+        );
+    }
     let mut data: Value = serde_json::from_str(BLOCKED).unwrap();
     data["hosts"].as_array_mut().unwrap().reverse();
     data["peers"].as_array_mut().unwrap().reverse();

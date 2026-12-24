@@ -54,6 +54,8 @@ It selects `local` when `local_available` is true. Otherwise it selects the firs
 among hosts blocked only by a reset, or `null` if there is no such host.
 A wait is a successful decision. Take a new snapshot before retrying.
 
+Hosts in the `idle`, `ready`, and `running` Boat states must pass the same link,
+capacity, and reset checks before the inventory reports `ready`.
 The first applicable row determines the host state.
 
 | State | Reason |
@@ -62,7 +64,7 @@ The first applicable row determines the host state.
 | `shared_peer` | Several host records claim this peer, even if one host is stopped. |
 | `duplicate_peer` | Several native peer records have this ID. |
 | `stopped` | The host is stopped or archived. |
-| `unavailable` | The host reports any other state except `running`. |
+| `unavailable` | Boat reports an unrecognized state. |
 | `stale_link` | The configured peer is missing. |
 | `unreachable` | The native peer did not answer. |
 | `unknown_capacity` | The agent count is unknown. |
