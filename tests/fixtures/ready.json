@@ -1,0 +1,1 @@
+{"now":100,"local_available":false,"hosts":[{"id":"a","peer":"p","state":"running","agents":0,"limit":1,"reset":null}],"peers":[{"id":"p","reachable":true}]}
