@@ -31,7 +31,7 @@ TelemetryReset ==
 ObservedPending ==
     IF host /= "running" THEN pending_reset
     ELSE IF agent = "resumed" THEN TelemetryReset
-    ELSE IF pending_reset /= 0 /\ now <= pending_reset + GRACE THEN
+    ELSE IF pending_reset /= 0 /\ now >= pending_reset /\ now <= pending_reset + GRACE THEN
         IF TelemetryReset /= 0 THEN Min(pending_reset, TelemetryReset) ELSE pending_reset
     ELSE TelemetryReset
 
