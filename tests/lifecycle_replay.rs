@@ -1,0 +1,1167 @@
+use boat_agent_pool::Alias;
+use boat_agent_pool::lifecycle::{
+    AgentTelemetry, DurationSec, HostAction, HostObservation, HostPhase, HostRecord, ObservedPower,
+    Policy, PolicyError, StartBudget, StartReason, TickContext, UnixSec, reconcile_pool,
+};
+use std::collections::BTreeMap;
+
+fn alias(name: &str) -> Alias {
+    Alias::try_from(name).unwrap()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimHostState {
+    Stopped,
+    Starting { ready_at: UnixSec, ttl: DurationSec },
+    Running { idle_until: UnixSec },
+    Stopping { stopped_at: UnixSec },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimAgentState {
+    Waiting {
+        reset_at: UnixSec,
+        resume_lag: DurationSec,
+        later_reset: Option<UnixSec>,
+    },
+    Resumed {
+        later_reset: Option<UnixSec>,
+    },
+    Cancelled,
+}
+
+struct FakeHost {
+    power: SimHostState,
+    agent: SimAgentState,
+    last_completed_at: UnixSec,
+    limit: u64,
+    boot_delay: DurationSec,
+    stop_delay: DurationSec,
+    telemetry_outage_until: Option<UnixSec>,
+    starts: u64,
+    reset_starts: u64,
+    extends: u64,
+    planned_stops: u64,
+    early_stops: u64,
+    resumes: u64,
+}
+
+impl FakeHost {
+    fn advance_physics(&mut self, now: UnixSec, policy: Policy) {
+        if let SimHostState::Starting { ready_at, ttl } = self.power
+            && now >= ready_at
+        {
+            self.power = SimHostState::Running {
+                idle_until: ready_at.saturating_add(ttl),
+            };
+        }
+        if let SimHostState::Stopping { stopped_at } = self.power
+            && now >= stopped_at
+        {
+            self.power = SimHostState::Stopped;
+        }
+        if let SimHostState::Running { idle_until } = self.power
+            && now >= idle_until
+        {
+            if let SimAgentState::Waiting { reset_at, .. } = self.agent
+                && reset_at <= now.saturating_add(policy.worth_stop())
+            {
+                self.early_stops += 1;
+            }
+            self.power = SimHostState::Stopped;
+        }
+        if let SimHostState::Running { .. } = self.power
+            && let SimAgentState::Waiting {
+                reset_at,
+                resume_lag,
+                later_reset,
+            } = self.agent
+            && now >= reset_at.saturating_add(resume_lag)
+        {
+            self.agent = SimAgentState::Resumed { later_reset };
+            self.resumes += 1;
+        }
+    }
+
+    fn observe(&self, now: UnixSec) -> HostObservation {
+        let power = match self.power {
+            SimHostState::Stopped => ObservedPower::Stopped,
+            SimHostState::Starting { .. } => ObservedPower::Starting,
+            SimHostState::Running { idle_until } => ObservedPower::Running { idle_until },
+            SimHostState::Stopping { .. } => ObservedPower::Stopping,
+        };
+        let telemetry = match self.power {
+            SimHostState::Running { .. }
+                if self.telemetry_outage_until.is_none_or(|until| now >= until) =>
+            {
+                let (active_agents, next_reset) = match self.agent {
+                    SimAgentState::Waiting {
+                        reset_at,
+                        later_reset,
+                        ..
+                    } => {
+                        let reported_reset = if now < reset_at {
+                            Some(reset_at)
+                        } else {
+                            later_reset
+                        };
+                        (0, reported_reset)
+                    }
+                    SimAgentState::Resumed { later_reset } => (1, later_reset),
+                    SimAgentState::Cancelled => (0, None),
+                };
+                Some(AgentTelemetry {
+                    active_agents,
+                    pending_checks: 0,
+                    quiet_for: Some(now.elapsed_since(self.last_completed_at)),
+                    next_reset,
+                })
+            }
+            _ => None,
+        };
+        HostObservation {
+            power,
+            telemetry,
+            limit: self.limit,
+        }
+    }
+
+    fn apply_action(&mut self, now: UnixSec, action: HostAction, policy: Policy) {
+        match action {
+            HostAction::Hold => {}
+            HostAction::ExtendTtl { ttl } => {
+                if let SimHostState::Running { .. } = self.power {
+                    self.extends += 1;
+                    self.power = SimHostState::Running {
+                        idle_until: now.saturating_add(ttl),
+                    };
+                }
+            }
+            HostAction::StopExact => {
+                if let SimAgentState::Waiting { reset_at, .. } = self.agent {
+                    if reset_at <= now.saturating_add(policy.worth_stop()) {
+                        self.early_stops += 1;
+                    } else {
+                        self.planned_stops += 1;
+                    }
+                }
+                if self.stop_delay.0 == 0 {
+                    self.power = SimHostState::Stopped;
+                } else {
+                    self.power = SimHostState::Stopping {
+                        stopped_at: now.saturating_add(self.stop_delay),
+                    };
+                }
+            }
+            HostAction::Start { reason, ttl } => {
+                assert!(
+                    matches!(self.power, SimHostState::Stopped),
+                    "double start on non-stopped host at t={}",
+                    now.0
+                );
+                self.starts += 1;
+                if matches!(reason, StartReason::ResetWake { .. }) {
+                    self.reset_starts += 1;
+                }
+                if self.boot_delay.0 == 0 {
+                    self.power = SimHostState::Running {
+                        idle_until: now.saturating_add(ttl),
+                    };
+                } else {
+                    self.power = SimHostState::Starting {
+                        ready_at: now.saturating_add(self.boot_delay),
+                        ttl,
+                    };
+                }
+            }
+        }
+    }
+}
+
+fn step_single_host(
+    host_id: &Alias,
+    sim: &mut FakeHost,
+    state: &mut BTreeMap<Alias, HostRecord>,
+    now: UnixSec,
+    local_short: bool,
+    budget: StartBudget,
+    policy: Policy,
+) -> HostAction {
+    sim.advance_physics(now, policy);
+    let mut obs = BTreeMap::new();
+    obs.insert(host_id.clone(), sim.observe(now));
+    let ctx = TickContext {
+        now,
+        local_short,
+        budget,
+        policy,
+    };
+    let step = reconcile_pool(ctx, state, &obs);
+    *state = step.hosts;
+    let action = step.actions[host_id];
+    sim.apply_action(now, action, policy);
+    action
+}
+
+#[test]
+fn policy_rejects_unsafe_timer_relations() {
+    let valid = Policy::default_pool();
+    assert_eq!(valid.early_wake(), DurationSec(120));
+    assert_eq!(valid.worth_stop(), DurationSec(600));
+    assert_eq!(valid.extend_ttl(), DurationSec(1800));
+
+    assert_eq!(
+        Policy::new(
+            DurationSec(0),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(1800),
+            DurationSec(120),
+        ),
+        Err(PolicyError::ZeroDuration("early_wake"))
+    );
+    assert_eq!(
+        Policy::new(
+            DurationSec(600),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(1800),
+            DurationSec(120),
+        ),
+        Err(PolicyError::WorthStopNotGreaterThanEarlyWake)
+    );
+    assert_eq!(
+        Policy::new(
+            DurationSec(120),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(360),
+            DurationSec(120),
+        ),
+        Err(PolicyError::ExtendTtlTooShortForResumeGrace)
+    );
+    assert_eq!(
+        Policy::new(
+            DurationSec(120),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(0),
+            DurationSec(180),
+            DurationSec(1800),
+            DurationSec(120),
+        ),
+        Err(PolicyError::ZeroDuration("resume_grace"))
+    );
+    assert_eq!(
+        Policy::new(
+            DurationSec(120),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(0),
+            DurationSec(1800),
+            DurationSec(120),
+        ),
+        Err(PolicyError::ZeroDuration("extend_margin"))
+    );
+    assert_eq!(
+        Policy::new(
+            DurationSec(120),
+            DurationSec(600),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(180),
+            DurationSec(1800),
+            DurationSec(0),
+        ),
+        Err(PolicyError::ZeroDuration("start_timeout"))
+    );
+}
+
+#[test]
+fn simultaneous_reset_and_idle_timer_extends_and_resumes_once() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1800))),
+    )]);
+    let mut sim = FakeHost {
+        power: SimHostState::Running {
+            idle_until: UnixSec(1800),
+        },
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(1800),
+            resume_lag: DurationSec(15),
+            later_reset: None,
+        },
+        last_completed_at: UnixSec(1000),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    let first = step_single_host(
+        &h1,
+        &mut sim,
+        &mut state,
+        UnixSec(1740),
+        false,
+        StartBudget::Included,
+        policy,
+    );
+    assert_eq!(
+        first,
+        HostAction::ExtendTtl {
+            ttl: policy.extend_ttl()
+        }
+    );
+
+    for t in [1800, 1815, 1860, 1920] {
+        step_single_host(
+            &h1,
+            &mut sim,
+            &mut state,
+            UnixSec(t),
+            false,
+            StartBudget::Included,
+            policy,
+        );
+    }
+
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.starts, 0);
+    assert_eq!(sim.resumes, 1);
+    assert!(sim.extends >= 1);
+    assert!(matches!(sim.power, SimHostState::Running { .. }));
+    assert_eq!(state[&h1].pending_reset, None);
+}
+
+#[test]
+fn idle_timer_just_before_reset_never_causes_early_stop_or_extra_start() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1830))),
+    )]);
+    let mut sim = FakeHost {
+        power: SimHostState::Running {
+            idle_until: UnixSec(1800),
+        },
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(1830),
+            resume_lag: DurationSec(15),
+            later_reset: None,
+        },
+        last_completed_at: UnixSec(1000),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    for t in (1740..=1920).step_by(60) {
+        step_single_host(
+            &h1,
+            &mut sim,
+            &mut state,
+            UnixSec(t),
+            false,
+            StartBudget::Included,
+            policy,
+        );
+    }
+
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.starts, 0);
+    assert_eq!(sim.resumes, 1);
+    assert!(sim.extends >= 1);
+}
+
+#[test]
+fn long_wait_stops_once_wakes_once_and_ignores_second_reset_during_resume_grace() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1000))),
+    )]);
+    let mut sim = FakeHost {
+        power: SimHostState::Running {
+            idle_until: UnixSec(1800),
+        },
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(1000),
+            resume_lag: DurationSec(30),
+            later_reset: Some(UnixSec(2000)),
+        },
+        last_completed_at: UnixSec(0),
+        limit: 4,
+        boot_delay: DurationSec(60),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    let stop_action = step_single_host(
+        &h1,
+        &mut sim,
+        &mut state,
+        UnixSec(180),
+        false,
+        StartBudget::Included,
+        policy,
+    );
+    assert_eq!(stop_action, HostAction::StopExact);
+    assert_eq!(state[&h1].pending_reset, Some(UnixSec(1000)));
+
+    for t in (240..=1140).step_by(60) {
+        step_single_host(
+            &h1,
+            &mut sim,
+            &mut state,
+            UnixSec(t),
+            false,
+            StartBudget::Included,
+            policy,
+        );
+    }
+
+    assert_eq!(sim.planned_stops, 1);
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.starts, 1);
+    assert_eq!(sim.reset_starts, 1);
+    assert_eq!(sim.resumes, 1);
+    assert_eq!(state[&h1].pending_reset, Some(UnixSec(2000)));
+}
+
+#[test]
+fn simultaneous_due_reset_and_memory_shortage_never_double_starts() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1000))))]);
+
+    let obs_stopped = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Stopped,
+            telemetry: None,
+            limit: 4,
+        },
+    )]);
+    let step1 = reconcile_pool(
+        TickContext {
+            now: UnixSec(880),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs_stopped,
+    );
+    assert_eq!(
+        step1.actions[&h1],
+        HostAction::Start {
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1000),
+            },
+            ttl: policy.extend_ttl(),
+        }
+    );
+    assert_eq!(
+        step1.hosts[&h1].phase,
+        HostPhase::Starting {
+            started_at: UnixSec(880),
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1000),
+            },
+        }
+    );
+    state = step1.hosts;
+
+    let step2_stale_stopped = reconcile_pool(
+        TickContext {
+            now: UnixSec(940),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs_stopped,
+    );
+    assert_eq!(step2_stale_stopped.actions[&h1], HostAction::Hold);
+    assert_eq!(
+        step2_stale_stopped.hosts[&h1].pending_reset,
+        Some(UnixSec(1000))
+    );
+    state = step2_stale_stopped.hosts;
+
+    let obs_starting = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Starting,
+            telemetry: None,
+            limit: 4,
+        },
+    )]);
+    let step3_starting = reconcile_pool(
+        TickContext {
+            now: UnixSec(970),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs_starting,
+    );
+    assert_eq!(step3_starting.actions[&h1], HostAction::Hold);
+    assert_eq!(step3_starting.hosts[&h1].pending_reset, Some(UnixSec(1000)));
+}
+
+#[test]
+fn unexpected_stop_at_exact_reset_recovers_once_without_stranding() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1800))),
+    )]);
+
+    let obs_running_at_reset = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Running {
+                idle_until: UnixSec(1800),
+            },
+            telemetry: Some(AgentTelemetry {
+                active_agents: 0,
+                pending_checks: 0,
+                quiet_for: Some(DurationSec(500)),
+                next_reset: None,
+            }),
+            limit: 4,
+        },
+    )]);
+    let step1 = reconcile_pool(
+        TickContext {
+            now: UnixSec(1800),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs_running_at_reset,
+    );
+    assert_eq!(step1.hosts[&h1].pending_reset, Some(UnixSec(1800)));
+    assert_eq!(
+        step1.actions[&h1],
+        HostAction::ExtendTtl {
+            ttl: policy.extend_ttl()
+        }
+    );
+    state = step1.hosts;
+
+    let obs_stopped = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Stopped,
+            telemetry: None,
+            limit: 4,
+        },
+    )]);
+    let step2 = reconcile_pool(
+        TickContext {
+            now: UnixSec(1860),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs_stopped,
+    );
+    assert_eq!(
+        step2.actions[&h1],
+        HostAction::Start {
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1800),
+            },
+            ttl: policy.extend_ttl(),
+        }
+    );
+    assert_eq!(step2.hosts[&h1].pending_reset, Some(UnixSec(1800)));
+}
+
+#[test]
+fn start_budget_enforces_exhausted_and_paid_reset_window() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let state = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1000))))]);
+    let obs = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Stopped,
+            telemetry: None,
+            limit: 4,
+        },
+    )]);
+
+    let exhausted = reconcile_pool(
+        TickContext {
+            now: UnixSec(940),
+            local_short: true,
+            budget: StartBudget::Exhausted,
+            policy,
+        },
+        &state,
+        &obs,
+    );
+    assert_eq!(exhausted.actions[&h1], HostAction::Hold);
+    assert_eq!(exhausted.hosts[&h1].pending_reset, Some(UnixSec(1000)));
+
+    let paid_too_early = reconcile_pool(
+        TickContext {
+            now: UnixSec(939),
+            local_short: true,
+            budget: StartBudget::PaidResetOnly,
+            policy,
+        },
+        &state,
+        &obs,
+    );
+    assert_eq!(paid_too_early.actions[&h1], HostAction::Hold);
+
+    let paid_on_time = reconcile_pool(
+        TickContext {
+            now: UnixSec(940),
+            local_short: false,
+            budget: StartBudget::PaidResetOnly,
+            policy,
+        },
+        &state,
+        &obs,
+    );
+    assert_eq!(
+        paid_on_time.actions[&h1],
+        HostAction::Start {
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1000),
+            },
+            ttl: policy.extend_ttl(),
+        }
+    );
+
+    let paid_for_shortage_only = reconcile_pool(
+        TickContext {
+            now: UnixSec(940),
+            local_short: true,
+            budget: StartBudget::PaidResetOnly,
+            policy,
+        },
+        &BTreeMap::from([(h1.clone(), HostRecord::stopped(None))]),
+        &obs,
+    );
+    assert_eq!(paid_for_shortage_only.actions[&h1], HostAction::Hold);
+}
+
+#[test]
+fn transient_telemetry_outage_preserves_pending_reset_and_extends_ttl() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1800))),
+    )]);
+    let mut sim = FakeHost {
+        power: SimHostState::Running {
+            idle_until: UnixSec(1800),
+        },
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(1800),
+            resume_lag: DurationSec(20),
+            later_reset: None,
+        },
+        last_completed_at: UnixSec(1000),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: Some(UnixSec(1830)),
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    for t in (1620..=1920).step_by(60) {
+        step_single_host(
+            &h1,
+            &mut sim,
+            &mut state,
+            UnixSec(t),
+            false,
+            StartBudget::Included,
+            policy,
+        );
+    }
+
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.starts, 0);
+    assert_eq!(sim.resumes, 1);
+    assert!(sim.extends >= 1);
+}
+
+#[test]
+fn cancelled_waiting_agent_clears_pending_reset_after_resume_grace() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(2500), Some(UnixSec(1000))),
+    )]);
+    let mut sim = FakeHost {
+        power: SimHostState::Running {
+            idle_until: UnixSec(2500),
+        },
+        agent: SimAgentState::Cancelled,
+        last_completed_at: UnixSec(0),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    step_single_host(
+        &h1,
+        &mut sim,
+        &mut state,
+        UnixSec(1180),
+        false,
+        StartBudget::Included,
+        policy,
+    );
+    assert_eq!(state[&h1].pending_reset, Some(UnixSec(1000)));
+
+    step_single_host(
+        &h1,
+        &mut sim,
+        &mut state,
+        UnixSec(1181),
+        false,
+        StartBudget::Included,
+        policy,
+    );
+    assert_eq!(state[&h1].pending_reset, None);
+}
+
+#[test]
+fn multi_host_due_reset_satisfies_shortage_without_waking_second_host() {
+    let policy = Policy::default_pool();
+    let a = alias("a");
+    let b = alias("b");
+    let prior = BTreeMap::from([
+        (a.clone(), HostRecord::stopped(None)),
+        (b.clone(), HostRecord::stopped(Some(UnixSec(1000)))),
+    ]);
+    let obs = BTreeMap::from([
+        (
+            a.clone(),
+            HostObservation {
+                power: ObservedPower::Stopped,
+                telemetry: None,
+                limit: 4,
+            },
+        ),
+        (
+            b.clone(),
+            HostObservation {
+                power: ObservedPower::Stopped,
+                telemetry: None,
+                limit: 4,
+            },
+        ),
+    ]);
+
+    let step = reconcile_pool(
+        TickContext {
+            now: UnixSec(900),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &prior,
+        &obs,
+    );
+    assert_eq!(step.actions[&a], HostAction::Hold);
+    assert_eq!(
+        step.actions[&b],
+        HostAction::Start {
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1000),
+            },
+            ttl: policy.extend_ttl(),
+        }
+    );
+
+    let step_no_reset = reconcile_pool(
+        TickContext {
+            now: UnixSec(900),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &BTreeMap::from([
+            (a.clone(), HostRecord::stopped(None)),
+            (b.clone(), HostRecord::stopped(None)),
+        ]),
+        &obs,
+    );
+    assert_eq!(
+        step_no_reset.actions[&a],
+        HostAction::Start {
+            reason: StartReason::MemoryShortage,
+            ttl: policy.extend_ttl(),
+        }
+    );
+    assert_eq!(step_no_reset.actions[&b], HostAction::Hold);
+}
+
+#[test]
+fn extend_ttl_never_shortens_longer_existing_idle_deadline() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let state = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(2400), Some(UnixSec(2400))),
+    )]);
+    let obs = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Running {
+                idle_until: UnixSec(2400),
+            },
+            telemetry: Some(AgentTelemetry {
+                active_agents: 0,
+                pending_checks: 0,
+                quiet_for: Some(DurationSec(0)),
+                next_reset: Some(UnixSec(2400)),
+            }),
+            limit: 4,
+        },
+    )]);
+
+    let step = reconcile_pool(
+        TickContext {
+            now: UnixSec(0),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &state,
+        &obs,
+    );
+    assert_eq!(step.actions[&h1], HostAction::Hold);
+    assert_eq!(
+        step.hosts[&h1].phase,
+        HostPhase::Running {
+            idle_until: UnixSec(2400),
+            woke_at: None,
+        }
+    );
+}
+
+#[test]
+fn start_timeout_backs_off_without_wiping_pending_reset_and_retries_once() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let obs_stopped = BTreeMap::from([(
+        h1.clone(),
+        HostObservation {
+            power: ObservedPower::Stopped,
+            telemetry: None,
+            limit: 4,
+        },
+    )]);
+
+    let step1 = reconcile_pool(
+        TickContext {
+            now: UnixSec(880),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1000))))]),
+        &obs_stopped,
+    );
+    assert!(matches!(step1.actions[&h1], HostAction::Start { .. }));
+
+    let step2_in_timeout = reconcile_pool(
+        TickContext {
+            now: UnixSec(999),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &step1.hosts,
+        &obs_stopped,
+    );
+    assert_eq!(step2_in_timeout.actions[&h1], HostAction::Hold);
+    assert_eq!(
+        step2_in_timeout.hosts[&h1].pending_reset,
+        Some(UnixSec(1000))
+    );
+
+    let step3_timed_out = reconcile_pool(
+        TickContext {
+            now: UnixSec(1000),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &step2_in_timeout.hosts,
+        &obs_stopped,
+    );
+    assert_eq!(step3_timed_out.actions[&h1], HostAction::Hold);
+    assert_eq!(step3_timed_out.hosts[&h1].phase, HostPhase::Stopped);
+    assert_eq!(
+        step3_timed_out.hosts[&h1].pending_reset,
+        Some(UnixSec(1000))
+    );
+    assert_eq!(
+        step3_timed_out.hosts[&h1].start_backoff_until,
+        Some(UnixSec(1120))
+    );
+
+    let step4_after_backoff = reconcile_pool(
+        TickContext {
+            now: UnixSec(1120),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &step3_timed_out.hosts,
+        &obs_stopped,
+    );
+    assert_eq!(
+        step4_after_backoff.actions[&h1],
+        HostAction::Start {
+            reason: StartReason::ResetWake {
+                reset_at: UnixSec(1000),
+            },
+            ttl: policy.extend_ttl(),
+        }
+    );
+}
+
+#[test]
+fn replays_tla_counterexample_scenarios_under_model_policy() {
+    let policy = Policy::new(
+        DurationSec(1),
+        DurationSec(2),
+        DurationSec(0),
+        DurationSec(1),
+        DurationSec(1),
+        DurationSec(4),
+        DurationSec(2),
+    )
+    .unwrap();
+    let h1 = alias("h1");
+
+    for (running, reset_at_sec, idle_sec, short, later_reset) in [
+        (false, 2u64, 0u64, true, false),
+        (true, 2, 2, false, false),
+        (true, 2, 2, false, true),
+        (true, 4, 2, false, true),
+    ] {
+        let reset_at = UnixSec(reset_at_sec);
+        let (power, init_record) = if running {
+            (
+                SimHostState::Running {
+                    idle_until: UnixSec(idle_sec),
+                },
+                HostRecord::running(UnixSec(idle_sec), Some(reset_at)),
+            )
+        } else {
+            (SimHostState::Stopped, HostRecord::stopped(Some(reset_at)))
+        };
+        let mut state = BTreeMap::from([(h1.clone(), init_record)]);
+        let mut sim = FakeHost {
+            power,
+            agent: SimAgentState::Waiting {
+                reset_at,
+                resume_lag: DurationSec(1),
+                later_reset: later_reset.then_some(UnixSec(reset_at_sec + 4)),
+            },
+            last_completed_at: UnixSec(0),
+            limit: 4,
+            boot_delay: DurationSec(0),
+            stop_delay: DurationSec(0),
+            telemetry_outage_until: None,
+            starts: 0,
+            reset_starts: 0,
+            extends: 0,
+            planned_stops: 0,
+            early_stops: 0,
+            resumes: 0,
+        };
+
+        for t in 0..=6 {
+            step_single_host(
+                &h1,
+                &mut sim,
+                &mut state,
+                UnixSec(t),
+                short,
+                StartBudget::Included,
+                policy,
+            );
+            if matches!(sim.power, SimHostState::Stopped)
+                && matches!(sim.agent, SimAgentState::Waiting { .. })
+            {
+                assert!(state[&h1].pending_reset.is_some());
+            }
+        }
+
+        assert_eq!(sim.early_stops, 0);
+        assert!(sim.starts <= 1);
+        assert_eq!(sim.resumes, 1);
+    }
+}
+
+#[test]
+fn exhaustive_simulated_time_grid_resumes_once_without_early_stop_or_double_start() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut scenarios = 0usize;
+
+    for initial_running in [true, false] {
+        for reset_at_sec in [300u64, 600, 601, 1200, 2400] {
+            let idle_offsets: &[i64] = if initial_running {
+                &[-120, -60, -1, 0, 1, 60, 180, 600]
+            } else {
+                &[0]
+            };
+            for &idle_offset in idle_offsets {
+                let idle_sec = (reset_at_sec as i64 + idle_offset).max(60) as u64;
+                for resume_lag_sec in [0u64, 15, 60, 120] {
+                    for short_mode in [0u8, 1, 2] {
+                        for has_later_reset in [false, true] {
+                            for boot_delay_sec in [0u64, 30, 90] {
+                                scenarios += 1;
+                                let reset_at = UnixSec(reset_at_sec);
+                                let later_reset =
+                                    has_later_reset.then_some(UnixSec(reset_at_sec + 1200));
+                                let (power, init_record) = if initial_running {
+                                    (
+                                        SimHostState::Running {
+                                            idle_until: UnixSec(idle_sec),
+                                        },
+                                        HostRecord::running(UnixSec(idle_sec), Some(reset_at)),
+                                    )
+                                } else {
+                                    (SimHostState::Stopped, HostRecord::stopped(Some(reset_at)))
+                                };
+                                let mut state = BTreeMap::from([(h1.clone(), init_record)]);
+                                let mut sim = FakeHost {
+                                    power,
+                                    agent: SimAgentState::Waiting {
+                                        reset_at,
+                                        resume_lag: DurationSec(resume_lag_sec),
+                                        later_reset,
+                                    },
+                                    last_completed_at: UnixSec(0),
+                                    limit: 4,
+                                    boot_delay: DurationSec(boot_delay_sec),
+                                    stop_delay: DurationSec(0),
+                                    telemetry_outage_until: None,
+                                    starts: 0,
+                                    reset_starts: 0,
+                                    extends: 0,
+                                    planned_stops: 0,
+                                    early_stops: 0,
+                                    resumes: 0,
+                                };
+
+                                let end_sec = reset_at_sec + 360;
+                                let mut t = 0u64;
+                                while t <= end_sec {
+                                    let local_short = match short_mode {
+                                        0 => false,
+                                        1 => true,
+                                        _ => t >= reset_at_sec.saturating_sub(180),
+                                    };
+                                    step_single_host(
+                                        &h1,
+                                        &mut sim,
+                                        &mut state,
+                                        UnixSec(t),
+                                        local_short,
+                                        StartBudget::Included,
+                                        policy,
+                                    );
+                                    if matches!(sim.power, SimHostState::Stopped)
+                                        && matches!(sim.agent, SimAgentState::Waiting { .. })
+                                    {
+                                        assert!(
+                                            state[&h1].pending_reset.is_some(),
+                                            "stranded waiting agent at t={t} (running={initial_running}, reset={reset_at_sec}, idle={idle_sec}, short={short_mode})"
+                                        );
+                                    }
+                                    t += 60;
+                                }
+
+                                assert_eq!(
+                                    sim.early_stops, 0,
+                                    "early stop (running={initial_running}, reset={reset_at_sec}, idle={idle_sec}, lag={resume_lag_sec}, short={short_mode}, later={has_later_reset}, boot={boot_delay_sec})"
+                                );
+                                assert!(
+                                    sim.starts <= 1,
+                                    "double start count={} (running={initial_running}, reset={reset_at_sec}, idle={idle_sec}, lag={resume_lag_sec}, short={short_mode}, later={has_later_reset}, boot={boot_delay_sec})",
+                                    sim.starts
+                                );
+                                assert_eq!(
+                                    sim.resumes, 1,
+                                    "expected 1 resume, got {} (running={initial_running}, reset={reset_at_sec}, idle={idle_sec}, lag={resume_lag_sec}, short={short_mode}, later={has_later_reset}, boot={boot_delay_sec})",
+                                    sim.resumes
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    assert!(scenarios >= 3000);
+}
