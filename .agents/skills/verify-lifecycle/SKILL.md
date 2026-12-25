@@ -5,18 +5,18 @@ description: "Verify the reset and idle-timer lifecycle state machine in src/lif
 
 # Verify lifecycle
 
-Check that a host with a waiting agent resumes the agent once without an early stop, a stranded reset, or a double start within a reset cycle when the reset timer and Boat idle timer interact.
+Check that a host with a waiting agent resumes the agent once without an early stop, a stranded reset, or a duplicate wake when the reset timer, Boat idle timer, and start failures interact.
 
 ## Coverage
 
 | Artifact | Path |
 | --- | --- |
-| Rust state machine | `src/lifecycle.rs` (`Policy::new`, `reconcile_pool`, `reconcile_phase`, `reconcile_pending_reset`, `decide_host_action`) |
+| Rust state machine | `src/lifecycle.rs` (`Policy::new`, `reconcile_pool`, `reconcile_phase`, `reconcile_pending_reset`, `reconcile_shortage_state`, `decide_host_action`) |
 | Replay tests | `tests/lifecycle_replay.rs` |
 | TLA+ model | `verification/lifecycle/ResetIdleLifecycle.tla` |
 | Model config | `verification/lifecycle/ResetIdleLifecycle.cfg` |
 | Statechart view | `verification/lifecycle/ResetIdleLifecycle.view.mjs` |
-| Sync commit | `0f159aa5d2500549d591144ea886e749eed5a7a7` |
+| Sync commit | `bd7c10807c6fbc1e2bfca8fbe5f9edc13f363bff` |
 
 Run this check whenever a change touches `src/lifecycle.rs` or any caller that persists `HostRecord` or dispatches `HostAction`.
 
@@ -24,10 +24,10 @@ Run this check whenever a change touches `src/lifecycle.rs` or any caller that p
 
 - **NoEarlyStop.** Neither Boat idle expiry nor `HostAction::StopExact` stops a host while a waiting reset is inside `worth_stop` or `resume_grace`. Breaking this rule interrupts or strands a waiting agent.
 - **NoTtlShortening.** `HostAction::ExtendTtl` never shortens or no-ops an existing longer `idle_until`. Breaking this rule can pull a host's idle stop earlier.
-- **NoDoubleStart.** Within the single-host model with constant `short` and succeeding boots, one reset cycle emits at most one `HostAction::Start`. Breaking this rule wastes Boat starts and can trigger paid starts.
+- **NoDuplicateWake.** No duplicate start fires while `Starting`, retries wait for `BACKOFF`, and at most one successful start runs per reset cycle. Breaking this rule wastes Boat starts and can trigger paid starts.
 - **NoStrandedReset.** A stopped or stopping host with an unresumed waiting agent keeps `pending_reset`. Breaking this rule strands the waiting agent indefinitely.
 - **SingleResume.** A waiting agent resumes at most once. Breaking this rule duplicates work.
-- **TerminalResumed.** A waiting agent resumes before the model horizon ends. Breaking this rule means the host failed to stay online across the resume window.
+- **TerminalResumed.** A waiting agent resumes before the model horizon ends, including after up to `MAX_FAILS` failed starts or an earlier failed shortage start. Breaking this rule means a transient outage strands the reset.
 
 ## Run
 
@@ -49,7 +49,7 @@ cargo test --locked
 
 ## Bounds and exclusions
 
-- Model constants in `ResetIdleLifecycle.cfg` set `EARLY = 1`, `WORTH = 2`, `GRACE = 1`, `MARGIN = 1`, `TTL = 4`, and `MAX_T = 6`.
-- The TLA+ model holds `short` constant from `Init`, assumes one controller tick per time unit, assumes `idle_until` starts at least one tick ahead of `now`, assumes a starting boot completes by `reset_at`, and assumes T3 auto-resumes a waiting agent within `GRACE` while the host stays online.
-- Dynamic memory shortage clearing before a long wait, failed start retry caps (`max_start_attempts` and `start_backoff`), pre-reset cancellation or postponement, prolonged telemetry outages, `ObservedPower::Unavailable`, multi-host shortage selection, `StartBudget::PaidResetOnly`, `StartBudget::Exhausted`, and `Policy::new` validation sit outside the TLA+ model and run in `tests/lifecycle_replay.rs`.
+- Model constants in `ResetIdleLifecycle.cfg` set `EARLY = 1`, `WORTH = 2`, `GRACE = 1`, `MARGIN = 1`, `TTL = 4`, `BACKOFF = 1`, `MAX_FAILS = 2`, and `MAX_T = 9`.
+- The TLA+ model assumes one controller tick runs per time unit, `idle_until` starts at least one tick ahead of `now`, at most `MAX_FAILS` start attempts fail before Boat recovers, and T3 auto-resumes a waiting agent within `GRACE` of `max(reset_at, woke_at)` while the host stays online.
+- Multi-host shortage selection, 6-hour continuous shortage suppression (`ShortageState`), omitted observations carried over as `Hold`, stale past resets reported forever, prolonged telemetry outages, `StartBudget::PaidResetOnly`, `StartBudget::Exhausted`, and `Policy::new` validation sit outside the TLA+ model and run in `tests/lifecycle_replay.rs`.
 - Live Boat CLI calls, live T3 SQLite queries, and `/home/ubuntu/.local/bin/t3-agent-pool` integration sit outside both checks.
