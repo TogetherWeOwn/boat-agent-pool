@@ -37,6 +37,20 @@ pub enum PolicyError {
     ZeroDuration(&'static str),
     WorthStopNotGreaterThanEarlyWake,
     ExtendTtlTooShortForResumeGrace,
+    ZeroMaxStartAttempts,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PolicyConfig {
+    pub early_wake: DurationSec,
+    pub worth_stop: DurationSec,
+    pub quiet_before_stop: DurationSec,
+    pub resume_grace: DurationSec,
+    pub extend_margin: DurationSec,
+    pub extend_ttl: DurationSec,
+    pub start_timeout: DurationSec,
+    pub start_backoff: DurationSec,
+    pub max_start_attempts: u8,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -48,44 +62,46 @@ pub struct Policy {
     extend_margin: DurationSec,
     extend_ttl: DurationSec,
     start_timeout: DurationSec,
+    start_backoff: DurationSec,
+    max_start_attempts: u8,
 }
 
 impl Policy {
-    pub fn new(
-        early_wake: DurationSec,
-        worth_stop: DurationSec,
-        quiet_before_stop: DurationSec,
-        resume_grace: DurationSec,
-        extend_margin: DurationSec,
-        extend_ttl: DurationSec,
-        start_timeout: DurationSec,
-    ) -> Result<Self, PolicyError> {
-        if early_wake.0 == 0 {
+    pub fn new(config: PolicyConfig) -> Result<Self, PolicyError> {
+        if config.early_wake.0 == 0 {
             return Err(PolicyError::ZeroDuration("early_wake"));
         }
-        if worth_stop <= early_wake {
+        if config.worth_stop <= config.early_wake {
             return Err(PolicyError::WorthStopNotGreaterThanEarlyWake);
         }
-        if resume_grace.0 == 0 {
+        if config.resume_grace.0 == 0 {
             return Err(PolicyError::ZeroDuration("resume_grace"));
         }
-        if extend_margin.0 == 0 {
+        if config.extend_margin.0 == 0 {
             return Err(PolicyError::ZeroDuration("extend_margin"));
         }
-        if extend_ttl <= resume_grace.saturating_add(extend_margin) {
+        if config.extend_ttl <= config.resume_grace.saturating_add(config.extend_margin) {
             return Err(PolicyError::ExtendTtlTooShortForResumeGrace);
         }
-        if start_timeout.0 == 0 {
+        if config.start_timeout.0 == 0 {
             return Err(PolicyError::ZeroDuration("start_timeout"));
         }
+        if config.start_backoff.0 == 0 {
+            return Err(PolicyError::ZeroDuration("start_backoff"));
+        }
+        if config.max_start_attempts == 0 {
+            return Err(PolicyError::ZeroMaxStartAttempts);
+        }
         Ok(Self {
-            early_wake,
-            worth_stop,
-            quiet_before_stop,
-            resume_grace,
-            extend_margin,
-            extend_ttl,
-            start_timeout,
+            early_wake: config.early_wake,
+            worth_stop: config.worth_stop,
+            quiet_before_stop: config.quiet_before_stop,
+            resume_grace: config.resume_grace,
+            extend_margin: config.extend_margin,
+            extend_ttl: config.extend_ttl,
+            start_timeout: config.start_timeout,
+            start_backoff: config.start_backoff,
+            max_start_attempts: config.max_start_attempts,
         })
     }
 
@@ -98,6 +114,8 @@ impl Policy {
             extend_margin: DurationSec(180),
             extend_ttl: DurationSec(1800),
             start_timeout: DurationSec(120),
+            start_backoff: DurationSec(600),
+            max_start_attempts: 2,
         }
     }
 
@@ -127,6 +145,14 @@ impl Policy {
 
     pub const fn start_timeout(self) -> DurationSec {
         self.start_timeout
+    }
+
+    pub const fn start_backoff(self) -> DurationSec {
+        self.start_backoff
+    }
+
+    pub const fn max_start_attempts(self) -> u8 {
+        self.max_start_attempts
     }
 }
 
@@ -159,6 +185,7 @@ pub struct HostRecord {
     pub phase: HostPhase,
     pub pending_reset: Option<UnixSec>,
     pub start_backoff_until: Option<UnixSec>,
+    pub consecutive_start_failures: u8,
 }
 
 impl HostRecord {
@@ -167,6 +194,7 @@ impl HostRecord {
             phase: HostPhase::Stopped,
             pending_reset,
             start_backoff_until: None,
+            consecutive_start_failures: 0,
         }
     }
 
@@ -178,6 +206,7 @@ impl HostRecord {
             },
             pending_reset,
             start_backoff_until: None,
+            consecutive_start_failures: 0,
         }
     }
 }
@@ -270,28 +299,29 @@ pub fn reconcile_pool(
             .get(id)
             .cloned()
             .unwrap_or_else(|| HostRecord::stopped(None));
-        let (reconciled_phase, start_backoff_until) =
+        let (reconciled_phase, start_backoff_until, consecutive_start_failures) =
             reconcile_phase(&prev, obs.power, ctx.now, ctx.policy);
         let pending_reset = reconcile_pending_reset(
             prev.pending_reset,
-            obs.power,
-            obs.telemetry,
+            reconciled_phase,
+            obs,
             ctx.now,
             ctx.policy,
         );
-        let (next_phase, action) = decide_host_action(
-            reconciled_phase,
-            obs,
+        let reconciled = HostRecord {
+            phase: reconciled_phase,
             pending_reset,
             start_backoff_until,
-            ctx,
-        );
+            consecutive_start_failures,
+        };
+        let (next_phase, action) = decide_host_action(&reconciled, obs, ctx);
         hosts.insert(
             id.clone(),
             HostRecord {
                 phase: next_phase,
                 pending_reset,
                 start_backoff_until,
+                consecutive_start_failures,
             },
         );
         actions.insert(id.clone(), action);
@@ -300,7 +330,7 @@ pub fn reconcile_pool(
     if ctx.local_short
         && ctx.budget.allows_shortage()
         && !pool_has_capacity_or_waking(&hosts, observations)
-        && let Some(id) = first_shortage_wake_candidate(&hosts, observations, &actions, ctx.now)
+        && let Some(id) = first_shortage_wake_candidate(&hosts, observations, &actions, ctx)
     {
         let reason = StartReason::MemoryShortage;
         if let Some(record) = hosts.get_mut(&id) {
@@ -326,7 +356,7 @@ fn reconcile_phase(
     power: ObservedPower,
     now: UnixSec,
     policy: Policy,
-) -> (HostPhase, Option<UnixSec>) {
+) -> (HostPhase, Option<UnixSec>, u8) {
     match power {
         ObservedPower::Running { idle_until } => {
             let woke_at = match prev.phase {
@@ -341,12 +371,14 @@ fn reconcile_phase(
                     woke_at,
                 },
                 None,
+                0,
             )
         }
         ObservedPower::Starting => match prev.phase {
             HostPhase::Starting { started_at, reason } => (
                 HostPhase::Starting { started_at, reason },
                 prev.start_backoff_until,
+                prev.consecutive_start_failures,
             ),
             HostPhase::Stopped | HostPhase::Running { .. } | HostPhase::Stopping { .. } => (
                 HostPhase::Starting {
@@ -354,15 +386,19 @@ fn reconcile_phase(
                     reason: StartReason::MemoryShortage,
                 },
                 prev.start_backoff_until,
+                prev.consecutive_start_failures,
             ),
         },
         ObservedPower::Stopping => match prev.phase {
-            HostPhase::Stopping { started_at } => {
-                (HostPhase::Stopping { started_at }, prev.start_backoff_until)
-            }
+            HostPhase::Stopping { started_at } => (
+                HostPhase::Stopping { started_at },
+                prev.start_backoff_until,
+                prev.consecutive_start_failures,
+            ),
             HostPhase::Stopped | HostPhase::Starting { .. } | HostPhase::Running { .. } => (
                 HostPhase::Stopping { started_at: now },
                 prev.start_backoff_until,
+                prev.consecutive_start_failures,
             ),
         },
         ObservedPower::Stopped => match prev.phase {
@@ -371,46 +407,68 @@ fn reconcile_phase(
                     (
                         HostPhase::Starting { started_at, reason },
                         prev.start_backoff_until,
+                        prev.consecutive_start_failures,
                     )
                 } else {
                     (
                         HostPhase::Stopped,
-                        Some(now.saturating_add(policy.start_timeout)),
+                        Some(now.saturating_add(policy.start_backoff)),
+                        prev.consecutive_start_failures.saturating_add(1),
                     )
                 }
             }
-            HostPhase::Stopped | HostPhase::Running { .. } | HostPhase::Stopping { .. } => {
-                (HostPhase::Stopped, prev.start_backoff_until)
-            }
+            HostPhase::Stopped | HostPhase::Running { .. } | HostPhase::Stopping { .. } => (
+                HostPhase::Stopped,
+                prev.start_backoff_until,
+                prev.consecutive_start_failures,
+            ),
         },
-        ObservedPower::Unavailable => (prev.phase, prev.start_backoff_until),
+        ObservedPower::Unavailable => (
+            prev.phase,
+            prev.start_backoff_until,
+            prev.consecutive_start_failures,
+        ),
     }
 }
 
 fn reconcile_pending_reset(
     prior: Option<UnixSec>,
-    power: ObservedPower,
-    telemetry: Option<AgentTelemetry>,
+    phase: HostPhase,
+    obs: &HostObservation,
     now: UnixSec,
     policy: Policy,
 ) -> Option<UnixSec> {
-    match power {
+    match obs.power {
         ObservedPower::Stopped
         | ObservedPower::Starting
         | ObservedPower::Stopping
         | ObservedPower::Unavailable => prior,
         ObservedPower::Running { .. } => {
-            let Some(t) = telemetry else {
-                return prior;
+            let woke_at = match phase {
+                HostPhase::Running { woke_at, .. } => woke_at,
+                HostPhase::Stopped | HostPhase::Starting { .. } | HostPhase::Stopping { .. } => {
+                    None
+                }
+            };
+            let grace_deadline = |r: UnixSec| {
+                let anchor = match woke_at {
+                    Some(w) if w > r => w,
+                    Some(_) | None => r,
+                };
+                anchor.saturating_add(policy.resume_grace)
+            };
+            let Some(t) = obs.telemetry else {
+                return prior.filter(|&r| now <= grace_deadline(r));
             };
             if t.active_agents > 0 {
                 return t.next_reset;
             }
             if let Some(r) = prior
-                && now <= r.saturating_add(policy.resume_grace)
+                && now >= r
+                && now <= grace_deadline(r)
             {
                 return Some(match t.next_reset {
-                    Some(obs) if obs < r => obs,
+                    Some(obs_reset) if obs_reset < r => obs_reset,
                     Some(_) | None => r,
                 });
             }
@@ -419,18 +477,23 @@ fn reconcile_pending_reset(
     }
 }
 
+fn can_attempt_start(record: &HostRecord, ctx: TickContext) -> bool {
+    record.consecutive_start_failures < ctx.policy.max_start_attempts
+        && record
+            .start_backoff_until
+            .is_none_or(|until| ctx.now >= until)
+}
+
 fn decide_host_action(
-    phase: HostPhase,
+    record: &HostRecord,
     obs: &HostObservation,
-    pending_reset: Option<UnixSec>,
-    start_backoff_until: Option<UnixSec>,
     ctx: TickContext,
 ) -> (HostPhase, HostAction) {
     if matches!(obs.power, ObservedPower::Unavailable) {
-        return (phase, HostAction::Hold);
+        return (record.phase, HostAction::Hold);
     }
 
-    match phase {
+    match record.phase {
         HostPhase::Running {
             idle_until,
             woke_at,
@@ -443,7 +506,9 @@ fn decide_host_action(
                             .is_some_and(|q| q >= ctx.policy.quiet_before_stop)
                 })
                 && woke_at.is_none_or(|w| ctx.now.elapsed_since(w) >= ctx.policy.quiet_before_stop)
-                && pending_reset.is_some_and(|r| r > ctx.now.saturating_add(ctx.policy.worth_stop));
+                && record
+                    .pending_reset
+                    .is_some_and(|r| r > ctx.now.saturating_add(ctx.policy.worth_stop));
 
             if worth_stopping {
                 return (
@@ -457,13 +522,13 @@ fn decide_host_action(
             let active_work = obs
                 .telemetry
                 .is_some_and(|t| t.active_agents > 0 || t.pending_checks > 0);
-            let needs_keep_alive = active_work || pending_reset.is_some();
+            let needs_keep_alive = active_work || record.pending_reset.is_some();
             if needs_keep_alive {
                 let base_floor = ctx
                     .now
                     .saturating_add(ctx.policy.extend_margin)
                     .saturating_add(DurationSec(1));
-                let required_idle = match pending_reset {
+                let required_idle = match record.pending_reset {
                     Some(r) if !active_work => base_floor.max(
                         r.saturating_add(ctx.policy.resume_grace)
                             .saturating_add(ctx.policy.extend_margin),
@@ -495,10 +560,9 @@ fn decide_host_action(
             )
         }
         HostPhase::Stopped => {
-            let backoff_elapsed = start_backoff_until.is_none_or(|until| ctx.now >= until);
-            if let Some(reset_at) = pending_reset
+            if let Some(reset_at) = record.pending_reset
                 && reset_at <= ctx.now.saturating_add(ctx.policy.early_wake)
-                && backoff_elapsed
+                && can_attempt_start(record, ctx)
                 && ctx.budget.allows_reset(ctx.now, reset_at)
             {
                 let reason = StartReason::ResetWake { reset_at };
@@ -515,7 +579,7 @@ fn decide_host_action(
             }
             (HostPhase::Stopped, HostAction::Hold)
         }
-        HostPhase::Starting { .. } | HostPhase::Stopping { .. } => (phase, HostAction::Hold),
+        HostPhase::Starting { .. } | HostPhase::Stopping { .. } => (record.phase, HostAction::Hold),
     }
 }
 
@@ -542,7 +606,7 @@ fn first_shortage_wake_candidate(
     hosts: &BTreeMap<Alias, HostRecord>,
     observations: &BTreeMap<Alias, HostObservation>,
     actions: &BTreeMap<Alias, HostAction>,
-    now: UnixSec,
+    ctx: TickContext,
 ) -> Option<Alias> {
     hosts.iter().find_map(|(id, record)| {
         let obs = observations.get(id)?;
@@ -550,8 +614,7 @@ fn first_shortage_wake_candidate(
         let is_stopped = matches!(record.phase, HostPhase::Stopped)
             && matches!(obs.power, ObservedPower::Stopped);
         let is_holding = matches!(action, HostAction::Hold);
-        let backoff_elapsed = record.start_backoff_until.is_none_or(|until| now >= until);
-        if is_stopped && is_holding && backoff_elapsed {
+        if is_stopped && is_holding && can_attempt_start(record, ctx) {
             Some(id.clone())
         } else {
             None
