@@ -1,8 +1,8 @@
 use boat_agent_pool::Alias;
 use boat_agent_pool::lifecycle::{
     AgentTelemetry, DurationSec, HostAction, HostObservation, HostPhase, HostRecord, ObservedPower,
-    Policy, PolicyConfig, PolicyError, StartBudget, StartReason, TickContext, UnixSec,
-    reconcile_pool,
+    Policy, PolicyConfig, PolicyError, ShortageState, StartBudget, StartReason, TickContext,
+    UnixSec, reconcile_pool,
 };
 use std::collections::BTreeMap;
 
@@ -214,7 +214,6 @@ fn default_config() -> PolicyConfig {
         extend_ttl: DurationSec(1800),
         start_timeout: DurationSec(120),
         start_backoff: DurationSec(600),
-        max_start_attempts: 2,
     }
 }
 
@@ -225,7 +224,6 @@ fn policy_rejects_unsafe_timer_relations() {
     assert_eq!(valid.worth_stop(), DurationSec(600));
     assert_eq!(valid.extend_ttl(), DurationSec(1800));
     assert_eq!(valid.start_backoff(), DurationSec(600));
-    assert_eq!(valid.max_start_attempts(), 2);
 
     assert_eq!(
         Policy::new(PolicyConfig {
@@ -276,13 +274,6 @@ fn policy_rejects_unsafe_timer_relations() {
             ..default_config()
         }),
         Err(PolicyError::ZeroDuration("start_backoff"))
-    );
-    assert_eq!(
-        Policy::new(PolicyConfig {
-            max_start_attempts: 0,
-            ..default_config()
-        }),
-        Err(PolicyError::ZeroMaxStartAttempts)
     );
 }
 
@@ -961,10 +952,10 @@ fn start_timeout_backs_off_without_wiping_pending_reset_and_retries_once() {
         Some(UnixSec(1000))
     );
     assert_eq!(
-        step3_timed_out.hosts[&h1].start_backoff_until,
+        step3_timed_out.hosts[&h1].reset_backoff_until,
         Some(UnixSec(1600))
     );
-    assert_eq!(step3_timed_out.hosts[&h1].consecutive_start_failures, 1);
+    assert_eq!(step3_timed_out.hosts[&h1].shortage_backoff_until, None);
 
     let step4_still_in_backoff = reconcile_pool(
         TickContext {
@@ -999,8 +990,156 @@ fn start_timeout_backs_off_without_wiping_pending_reset_and_retries_once() {
     );
 }
 
+fn json_round_trip(hosts: &BTreeMap<Alias, HostRecord>) -> BTreeMap<Alias, HostRecord> {
+    serde_json::from_str(&serde_json::to_string(hosts).unwrap()).unwrap()
+}
+
 #[test]
-fn repeated_start_failures_cap_at_max_start_attempts_with_backoff() {
+fn multiple_failed_reset_starts_recover_after_outage_with_bounded_retry_rate() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut hosts = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1200))))]);
+    let mut sim = FakeHost {
+        power: SimHostState::Stopped,
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(1200),
+            resume_lag: DurationSec(30),
+            later_reset: Some(UnixSec(5000)),
+        },
+        last_completed_at: UnixSec(0),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+    let mut start_times = Vec::new();
+    let heal_at = UnixSec(1980);
+
+    for now_sec in (0..=4000).step_by(60) {
+        let now = UnixSec(now_sec);
+        sim.advance_physics(now, policy);
+        let obs = BTreeMap::from([(h1.clone(), sim.observe(now))]);
+        let step = reconcile_pool(
+            TickContext {
+                now,
+                local_short: false,
+                budget: StartBudget::Included,
+                policy,
+            },
+            &hosts,
+            &obs,
+        );
+        let action = step.actions[&h1];
+        if let HostAction::Start { reason, .. } = action {
+            assert_eq!(
+                reason,
+                StartReason::ResetWake {
+                    reset_at: UnixSec(1200)
+                }
+            );
+            start_times.push(now_sec);
+            if now >= heal_at {
+                sim.apply_action(now, action, policy);
+            }
+        } else {
+            sim.apply_action(now, action, policy);
+        }
+        hosts = json_round_trip(&step.hosts);
+    }
+
+    assert_eq!(start_times, vec![1080, 1800, 2520]);
+    for pair in start_times.windows(2) {
+        assert!(pair[1] - pair[0] >= policy.start_timeout().0 + policy.start_backoff().0);
+    }
+    assert_eq!(sim.starts, 1);
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.resumes, 1);
+}
+
+#[test]
+fn failed_shortage_starts_hours_before_reset_do_not_consume_reset_attempts() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut hosts = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(18000))))]);
+    let mut sim = FakeHost {
+        power: SimHostState::Stopped,
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(18000),
+            resume_lag: DurationSec(15),
+            later_reset: None,
+        },
+        last_completed_at: UnixSec(0),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(0),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+    let heal_at = UnixSec(7200);
+    let mut attempts = Vec::new();
+
+    for now_sec in (0..=20000).step_by(60) {
+        let now = UnixSec(now_sec);
+        sim.advance_physics(now, policy);
+        let local_short = (600..660).contains(&now_sec)
+            || (3600..3660).contains(&now_sec)
+            || (17700..17760).contains(&now_sec);
+        let obs = BTreeMap::from([(h1.clone(), sim.observe(now))]);
+        let step = reconcile_pool(
+            TickContext {
+                now,
+                local_short,
+                budget: StartBudget::Included,
+                policy,
+            },
+            &hosts,
+            &obs,
+        );
+        let action = step.actions[&h1];
+        if let HostAction::Start { reason, .. } = action {
+            attempts.push((now_sec, reason));
+            if now >= heal_at && now_sec != 17700 {
+                sim.apply_action(now, action, policy);
+            }
+        } else {
+            sim.apply_action(now, action, policy);
+        }
+        hosts = json_round_trip(&step.hosts);
+    }
+
+    assert_eq!(
+        attempts,
+        vec![
+            (600, StartReason::MemoryShortage),
+            (3600, StartReason::MemoryShortage),
+            (17700, StartReason::MemoryShortage),
+            (
+                17880,
+                StartReason::ResetWake {
+                    reset_at: UnixSec(18000)
+                }
+            ),
+        ]
+    );
+    assert_eq!(sim.starts, 1);
+    assert_eq!(sim.reset_starts, 1);
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.resumes, 1);
+}
+
+#[test]
+fn retry_rate_stays_bounded_and_respects_budget_during_prolonged_outage() {
     let policy = Policy::default_pool();
     let h1 = alias("h1");
     let obs_stopped = BTreeMap::from([(
@@ -1011,32 +1150,348 @@ fn repeated_start_failures_cap_at_max_start_attempts_with_backoff() {
             limit: 4,
         },
     )]);
-    let mut state = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1000))))]);
-    let mut starts = 0u64;
+    let mut hosts = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(1200))))]);
+    let mut attempts = Vec::new();
 
-    for t in (880..=4480).step_by(60) {
+    for now_sec in (1080..=4680).step_by(60) {
+        let budget = if now_sec < 1140 {
+            StartBudget::PaidResetOnly
+        } else if (2500..3000).contains(&now_sec) {
+            StartBudget::Exhausted
+        } else {
+            StartBudget::PaidResetOnly
+        };
         let step = reconcile_pool(
             TickContext {
-                now: UnixSec(t),
+                now: UnixSec(now_sec),
+                local_short: true,
+                budget,
+                policy,
+            },
+            &hosts,
+            &obs_stopped,
+        );
+        if let HostAction::Start { reason, .. } = step.actions[&h1] {
+            assert_eq!(
+                reason,
+                StartReason::ResetWake {
+                    reset_at: UnixSec(1200)
+                }
+            );
+            attempts.push(now_sec);
+        }
+        hosts = json_round_trip(&step.hosts);
+    }
+
+    assert_eq!(attempts, vec![1140, 1860, 3000, 3720, 4440]);
+    for pair in attempts.windows(2) {
+        assert!(pair[1] - pair[0] >= policy.start_timeout().0 + policy.start_backoff().0);
+    }
+    assert_eq!(hosts[&h1].pending_reset, Some(UnixSec(1200)));
+}
+
+#[test]
+fn missing_host_observation_preserves_pending_reset_and_holds() {
+    let policy = Policy::default_pool();
+    let (h1, h2) = (alias("h1"), alias("h2"));
+    let mut hosts = BTreeMap::from([
+        (h1.clone(), HostRecord::stopped(Some(UnixSec(1000)))),
+        (h2.clone(), HostRecord::running(UnixSec(99999), None)),
+    ]);
+    let mut starts = 0u64;
+    let mut h1_up = false;
+
+    for now_sec in (400..=2000).step_by(60) {
+        let mut obs = BTreeMap::from([(
+            h2.clone(),
+            HostObservation {
+                power: ObservedPower::Running {
+                    idle_until: UnixSec(99999),
+                },
+                telemetry: Some(AgentTelemetry {
+                    active_agents: 1,
+                    pending_checks: 0,
+                    quiet_for: Some(DurationSec(9999)),
+                    next_reset: None,
+                }),
+                limit: 4,
+            },
+        )]);
+        if now_sec != 520 {
+            let h1_obs = if h1_up {
+                HostObservation {
+                    power: ObservedPower::Running {
+                        idle_until: UnixSec(99999),
+                    },
+                    telemetry: Some(AgentTelemetry {
+                        active_agents: 1,
+                        pending_checks: 0,
+                        quiet_for: Some(DurationSec(0)),
+                        next_reset: None,
+                    }),
+                    limit: 4,
+                }
+            } else {
+                HostObservation {
+                    power: ObservedPower::Stopped,
+                    telemetry: None,
+                    limit: 4,
+                }
+            };
+            obs.insert(h1.clone(), h1_obs);
+        }
+
+        let step = reconcile_pool(
+            TickContext {
+                now: UnixSec(now_sec),
+                local_short: false,
+                budget: StartBudget::Included,
+                policy,
+            },
+            &hosts,
+            &obs,
+        );
+        if now_sec == 520 {
+            assert_eq!(step.actions[&h1], HostAction::Hold);
+            assert_eq!(step.hosts[&h1].pending_reset, Some(UnixSec(1000)));
+        }
+        if matches!(step.actions.get(&h1), Some(HostAction::Start { .. })) {
+            starts += 1;
+            h1_up = true;
+        }
+        hosts = json_round_trip(&step.hosts);
+    }
+
+    assert_eq!(starts, 1);
+    assert_eq!(hosts[&h1].pending_reset, None);
+}
+
+#[test]
+fn long_shortage_without_placed_agent_starts_host_once() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut hosts = BTreeMap::from([(h1.clone(), HostRecord::stopped(None))]);
+    let mut idle_until: Option<u64> = None;
+    let mut starts = 0u64;
+
+    for now_sec in (0..=21600).step_by(60) {
+        if let Some(deadline) = idle_until
+            && now_sec >= deadline
+        {
+            idle_until = None;
+        }
+        let obs = BTreeMap::from([(
+            h1.clone(),
+            match idle_until {
+                Some(deadline) => HostObservation {
+                    power: ObservedPower::Running {
+                        idle_until: UnixSec(deadline),
+                    },
+                    telemetry: Some(AgentTelemetry {
+                        active_agents: 0,
+                        pending_checks: 0,
+                        quiet_for: Some(DurationSec(9999)),
+                        next_reset: None,
+                    }),
+                    limit: 4,
+                },
+                None => HostObservation {
+                    power: ObservedPower::Stopped,
+                    telemetry: None,
+                    limit: 4,
+                },
+            },
+        )]);
+        let step = reconcile_pool(
+            TickContext {
+                now: UnixSec(now_sec),
                 local_short: true,
                 budget: StartBudget::Included,
                 policy,
             },
-            &state,
-            &obs_stopped,
+            &hosts,
+            &obs,
         );
-        if matches!(step.actions[&h1], HostAction::Start { .. }) {
-            starts += 1;
+        match step.actions[&h1] {
+            HostAction::Start { ttl, .. } => {
+                starts += 1;
+                idle_until = Some(now_sec + ttl.0);
+            }
+            HostAction::ExtendTtl { ttl } => {
+                idle_until = Some(now_sec + ttl.0);
+            }
+            HostAction::StopExact => {
+                idle_until = None;
+            }
+            HostAction::Hold => {}
         }
-        state = step.hosts;
+        hosts = json_round_trip(&step.hosts);
     }
 
-    assert_eq!(starts, u64::from(policy.max_start_attempts()));
-    assert_eq!(
-        state[&h1].consecutive_start_failures,
-        policy.max_start_attempts()
+    assert_eq!(starts, 1);
+    assert_eq!(hosts[&h1].shortage_state, ShortageState::WaitingForAgent);
+
+    let clear_step = reconcile_pool(
+        TickContext {
+            now: UnixSec(21660),
+            local_short: false,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &hosts,
+        &BTreeMap::from([(
+            h1.clone(),
+            HostObservation {
+                power: ObservedPower::Stopped,
+                telemetry: None,
+                limit: 4,
+            },
+        )]),
     );
-    assert_eq!(state[&h1].pending_reset, Some(UnixSec(1000)));
+    assert_eq!(clear_step.hosts[&h1].shortage_state, ShortageState::Idle);
+}
+
+#[test]
+fn shortage_used_host_at_limit_wakes_second_host() {
+    let policy = Policy::default_pool();
+    let (h1, h2) = (alias("h1"), alias("h2"));
+    let prior = BTreeMap::from([
+        (
+            h1.clone(),
+            HostRecord {
+                phase: HostPhase::Running {
+                    idle_until: UnixSec(2400),
+                    woke_at: Some(UnixSec(600)),
+                },
+                pending_reset: None,
+                reset_backoff_until: None,
+                shortage_backoff_until: None,
+                shortage_state: ShortageState::WaitingForAgent,
+            },
+        ),
+        (h2.clone(), HostRecord::stopped(None)),
+    ]);
+    let obs = BTreeMap::from([
+        (
+            h1.clone(),
+            HostObservation {
+                power: ObservedPower::Running {
+                    idle_until: UnixSec(2400),
+                },
+                telemetry: Some(AgentTelemetry {
+                    active_agents: 4,
+                    pending_checks: 0,
+                    quiet_for: Some(DurationSec(0)),
+                    next_reset: None,
+                }),
+                limit: 4,
+            },
+        ),
+        (
+            h2.clone(),
+            HostObservation {
+                power: ObservedPower::Stopped,
+                telemetry: None,
+                limit: 4,
+            },
+        ),
+    ]);
+
+    let step = reconcile_pool(
+        TickContext {
+            now: UnixSec(660),
+            local_short: true,
+            budget: StartBudget::Included,
+            policy,
+        },
+        &prior,
+        &obs,
+    );
+    assert_eq!(step.hosts[&h1].shortage_state, ShortageState::Used);
+    assert_eq!(
+        step.actions[&h2],
+        HostAction::Start {
+            reason: StartReason::MemoryShortage,
+            ttl: policy.extend_ttl(),
+        }
+    );
+    assert_eq!(
+        step.hosts[&h2].shortage_state,
+        ShortageState::WaitingForAgent
+    );
+}
+
+#[test]
+fn stale_past_reset_reported_forever_expires_after_resume_grace_and_idles_off() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut hosts = BTreeMap::from([(
+        h1.clone(),
+        HostRecord::running(UnixSec(1800), Some(UnixSec(1000))),
+    )]);
+    let mut idle_until: Option<u64> = Some(1800);
+    let mut extends = 0u64;
+    let mut starts = 0u64;
+
+    for now_sec in (1000..=86400).step_by(60) {
+        if let Some(deadline) = idle_until
+            && now_sec >= deadline
+        {
+            idle_until = None;
+        }
+        let obs = BTreeMap::from([(
+            h1.clone(),
+            match idle_until {
+                Some(deadline) => HostObservation {
+                    power: ObservedPower::Running {
+                        idle_until: UnixSec(deadline),
+                    },
+                    telemetry: Some(AgentTelemetry {
+                        active_agents: 0,
+                        pending_checks: 0,
+                        quiet_for: Some(DurationSec(9999)),
+                        next_reset: Some(UnixSec(1000)),
+                    }),
+                    limit: 4,
+                },
+                None => HostObservation {
+                    power: ObservedPower::Stopped,
+                    telemetry: None,
+                    limit: 4,
+                },
+            },
+        )]);
+        let step = reconcile_pool(
+            TickContext {
+                now: UnixSec(now_sec),
+                local_short: false,
+                budget: StartBudget::Included,
+                policy,
+            },
+            &hosts,
+            &obs,
+        );
+        match step.actions[&h1] {
+            HostAction::ExtendTtl { ttl } => {
+                extends += 1;
+                idle_until = Some(now_sec + ttl.0);
+            }
+            HostAction::Start { ttl, .. } => {
+                starts += 1;
+                idle_until = Some(now_sec + ttl.0);
+            }
+            HostAction::StopExact => {
+                idle_until = None;
+            }
+            HostAction::Hold => {}
+        }
+        hosts = json_round_trip(&step.hosts);
+    }
+
+    assert_eq!(idle_until, None);
+    assert_eq!(extends, 0);
+    assert_eq!(starts, 0);
+    assert_eq!(hosts[&h1].pending_reset, None);
 }
 
 #[test]
@@ -1273,9 +1728,8 @@ fn replays_tla_counterexample_scenarios_under_model_policy() {
         resume_grace: DurationSec(1),
         extend_margin: DurationSec(1),
         extend_ttl: DurationSec(4),
-        start_timeout: DurationSec(2),
-        start_backoff: DurationSec(2),
-        max_start_attempts: 2,
+        start_timeout: DurationSec(1),
+        start_backoff: DurationSec(1),
     })
     .unwrap();
     let h1 = alias("h1");
