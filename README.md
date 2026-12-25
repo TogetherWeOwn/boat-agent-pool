@@ -72,6 +72,18 @@ The first applicable row determines the host state.
 | `reset_wait` | The reset is in the future. The report gives its time in `until`. |
 | `ready` | The host has spare capacity and no remaining blocker. A reset at `now` has elapsed. |
 
+## Lifecycle state machine
+
+`boat_agent_pool::lifecycle::reconcile_pool` returns updated `HostRecord` state
+and at most one `HostAction` per host for a tick. Persist `PoolStep.hosts`
+before executing `PoolStep.actions` so retries and overlapping ticks observe the
+in-flight transition. Hosts omitted from `observations` stay in `PoolStep.hosts`
+unchanged with `HostAction::Hold`. Drop decommissioned hosts from `prior`
+explicitly.
+
+Run the TLA+ lifecycle model in `verification/lifecycle/ResetIdleLifecycle.tla`
+through `.agents/skills/verify-lifecycle/SKILL.md`.
+
 ## Verify locally
 
 ```sh

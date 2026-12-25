@@ -1,3 +1,6 @@
+#![forbid(unsafe_code)]
+
+pub mod lifecycle;
 mod object;
 
 use object::Object;
@@ -17,9 +20,29 @@ struct Fields {
     peers: Vec<Object<Peer>>,
 }
 
-#[derive(Deserialize, Eq, Ord, PartialEq, PartialOrd)]
-#[serde(try_from = "String")]
-struct Alias(String);
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, Ord, PartialEq, PartialOrd)]
+#[serde(try_from = "String", into = "String")]
+pub struct Alias(String);
+
+impl Alias {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<Alias> for String {
+    fn from(alias: Alias) -> Self {
+        alias.0
+    }
+}
+
+impl TryFrom<&str> for Alias {
+    type Error = &'static str;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        Self::try_from(value.to_owned())
+    }
+}
 
 impl TryFrom<String> for Alias {
     type Error = &'static str;
