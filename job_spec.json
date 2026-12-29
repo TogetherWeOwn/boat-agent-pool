@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-boatpool-1-second-wake-r1-a1-002c4c9070ce",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-boatpool-1-second-wake-r1",
+  "repo": "TogetherWeOwn/boat-agent-pool",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "909712eb6fc7275083584f2180992efcae5a330b",
+  "setup": "full",
+  "start_by": 1798533437,
+  "task": "job-boatpool-1-second-wake-r1",
+  "timeout_seconds": 3600
+}
