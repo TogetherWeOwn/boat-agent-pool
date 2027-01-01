@@ -1905,3 +1905,89 @@ fn exhaustive_simulated_time_grid_resumes_once_without_early_stop_or_double_star
 
     assert_eq!(scenarios, 6480);
 }
+
+#[test]
+fn empty_shortage_host_idles_off_before_distant_reset() {
+    let policy = Policy::default_pool();
+    let h1 = alias("h1");
+    let mut state = BTreeMap::from([(h1.clone(), HostRecord::stopped(Some(UnixSec(20000))))]);
+    let mut sim = FakeHost {
+        power: SimHostState::Stopped,
+        agent: SimAgentState::Waiting {
+            reset_at: UnixSec(20000),
+            resume_lag: DurationSec(30),
+            later_reset: None,
+        },
+        last_completed_at: UnixSec(0),
+        limit: 4,
+        boot_delay: DurationSec(0),
+        stop_delay: DurationSec(60),
+        telemetry_outage_until: None,
+        starts: 0,
+        reset_starts: 0,
+        extends: 0,
+        planned_stops: 0,
+        early_stops: 0,
+        resumes: 0,
+    };
+
+    for t in (0..=20300).step_by(60) {
+        let local_short = true;
+        step_single_host(
+            &h1,
+            &mut sim,
+            &mut state,
+            UnixSec(t),
+            local_short,
+            StartBudget::Included,
+            policy,
+        );
+        if t == 3600 {
+            assert_eq!(sim.power, SimHostState::Stopped);
+            assert_eq!(sim.extends, 0);
+        }
+    }
+
+    assert_eq!(sim.starts, 2);
+    assert_eq!(sim.reset_starts, 1);
+    assert_eq!(sim.planned_stops, 0);
+    assert_eq!(sim.early_stops, 0);
+    assert_eq!(sim.resumes, 1);
+}
+
+#[test]
+fn shortage_waits_for_missing_running_host_until_its_idle_deadline() {
+    let a = alias("a");
+    let b = alias("b");
+    let prior = BTreeMap::from([(a.clone(), HostRecord::running(UnixSec(900), None))]);
+    let observations = BTreeMap::from([(
+        b.clone(),
+        HostObservation {
+            power: ObservedPower::Stopped,
+            telemetry: None,
+            limit: 1,
+        },
+    )]);
+    let tick = |now, hosts: &BTreeMap<Alias, HostRecord>| {
+        reconcile_pool(
+            TickContext {
+                now: UnixSec(now),
+                local_short: true,
+                budget: StartBudget::Included,
+                policy: Policy::default_pool(),
+            },
+            hosts,
+            &observations,
+        )
+    };
+    let gap = tick(899, &prior);
+    assert_eq!(gap.actions[&a], HostAction::Hold);
+    assert_eq!(gap.actions[&b], HostAction::Hold);
+    assert!(matches!(
+        tick(900, &gap.hosts).actions[&b],
+        HostAction::Start {
+            reason: StartReason::MemoryShortage,
+            ..
+        }
+    ));
+}
