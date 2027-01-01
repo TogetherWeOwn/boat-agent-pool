@@ -2,6 +2,7 @@
 
 pub mod lifecycle;
 mod object;
+pub mod recovery;
 
 use object::Object;
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,14 @@ impl Alias {
 impl From<Alias> for String {
     fn from(alias: Alias) -> Self {
         alias.0
+    }
+}
+
+impl std::str::FromStr for Alias {
+    type Err = &'static str;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::try_from(value)
     }
 }
 

@@ -209,7 +209,6 @@ TickNoop ==
 
 StartComplete ==
     /\ host = "starting"
-    /\ ~(start_reason = "shortage" /\ reset_at = 4 /\ fail_count < 1)
     /\ (fail_count = MAX_FAILS \/ now = started_at)
     /\ host' = "running"
     /\ idle_until' = now + TTL
