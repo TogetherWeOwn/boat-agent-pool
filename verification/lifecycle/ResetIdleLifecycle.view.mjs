@@ -33,6 +33,7 @@ export const step = (action, from, to) => {
   if (action === "StopComplete") return "host finishes stopping";
   if (action === "TickStartReset") return "start host for reset";
   if (action === "TickStartShortage") return "start host for shortage";
+  if (action === "StartComplete" && from.start_reason === "shortage") return "host comes online for shortage";
   if (action === "StartComplete") return "host comes online with fresh TTL";
   if (action === "StartFail") return "start fails, enter backoff";
   if (action === "BoatIdleExpire") return "Boat idle timer stops host";

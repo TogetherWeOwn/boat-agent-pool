@@ -352,7 +352,7 @@ pub fn reconcile_pool(
     if ctx.local_short
         && ctx.budget.allows_shortage()
         && !pool_has_shortage_waiting(&hosts)
-        && !pool_has_capacity_or_waking(&hosts, observations)
+        && !pool_has_capacity_or_waking(&hosts, observations, ctx.now)
         && let Some(id) = first_shortage_wake_candidate(&hosts, observations, &actions, ctx)
     {
         let reason = StartReason::MemoryShortage;
@@ -572,7 +572,18 @@ fn decide_host_action(
             let active_work = obs
                 .telemetry
                 .is_some_and(|t| t.active_agents > 0 || t.pending_checks > 0);
-            let needs_keep_alive = active_work || record.pending_reset.is_some();
+            // An unused shortage start can expire naturally before a distant reset.
+            let can_idle_off = record.shortage_state == ShortageState::WaitingForAgent
+                && obs.telemetry.is_some_and(|t| {
+                    t.quiet_for
+                        .is_some_and(|q| q >= ctx.policy.quiet_before_stop)
+                })
+                && record.pending_reset.is_some_and(|r| {
+                    r > idle_until
+                        .max(ctx.now)
+                        .saturating_add(ctx.policy.worth_stop)
+                });
+            let needs_keep_alive = active_work || (record.pending_reset.is_some() && !can_idle_off);
             if needs_keep_alive {
                 let base_floor = ctx
                     .now
@@ -645,12 +656,13 @@ fn pool_has_shortage_waiting(hosts: &BTreeMap<Alias, HostRecord>) -> bool {
 fn pool_has_capacity_or_waking(
     hosts: &BTreeMap<Alias, HostRecord>,
     observations: &BTreeMap<Alias, HostObservation>,
+    now: UnixSec,
 ) -> bool {
     hosts.iter().any(|(id, record)| match record.phase {
         HostPhase::Starting { .. } => true,
-        HostPhase::Running { .. } => {
+        HostPhase::Running { idle_until, .. } => {
             let Some(obs) = observations.get(id) else {
-                return false;
+                return now < idle_until;
             };
             match obs.telemetry {
                 None => true,

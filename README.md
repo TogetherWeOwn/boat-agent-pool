@@ -94,3 +94,21 @@ cargo run --quiet --locked < tests/fixtures/blocked.json
 ```
 
 The blocked fixture returns `wait` with `next_reset` set to `101`.
+
+### Recover multiple waits on one host
+
+Persist one `recovery::ResetQueue` per host alongside its `HostRecord`. Call
+`observe` for each wait. Reset times must increase for successive waits of the
+same agent. On a running host, call `next_running_reset` before `due` and use
+the result for `AgentTelemetry.next_reset`. A stale wait expires after grace
+without hiding another agent's later reset.
+
+Call `acknowledge` only for confirmed resumes. If the host ran and stopped
+between polls, reconcile receipts first and copy `next_offline_reset()` from
+the complete queue into `HostRecord.pending_reset` before the next tick.
+Without a receipt, a missed cycle and a failed start are indistinguishable.
+The queue does not guarantee exactly-once delivery to an external service.
+
+During a shortage, a missing running host defers another start until its last
+known idle deadline. An unused, quiet shortage host can idle off when its reset
+is more than the stop threshold beyond that deadline.
